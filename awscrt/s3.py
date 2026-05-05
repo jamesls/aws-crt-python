@@ -402,6 +402,7 @@ class S3Client(NativeResource):
             multipart_upload_threshold=None,
             fio_options=None,
             max_active_connections_override=None,
+            object_size_hint=None,
             on_headers=None,
             on_body=None,
             on_done=None,
@@ -492,6 +493,11 @@ class S3Client(NativeResource):
                 When set, this will cap the number of active connections for the meta request.
                 When not set, the client will determine it based on client side settings. (Recommended)
 
+            object_size_hint (Optional[int]): Total object size hint, in bytes.
+                The optimal strategy for downloading a file depends on its size.
+                This is just used as an estimate, so it's okay to provide an
+                approximate value if the exact size is unknown.
+
             on_headers: Optional callback invoked as the response received, and even the API request
                 has been split into multiple parts, this callback will only be invoked once as
                 it's just making one API request to S3.
@@ -579,6 +585,7 @@ class S3Client(NativeResource):
             multipart_upload_threshold=multipart_upload_threshold,
             fio_options=fio_options,
             max_active_connections_override=max_active_connections_override,
+            object_size_hint=object_size_hint,
             on_headers=on_headers,
             on_body=on_body,
             on_done=on_done,
@@ -618,6 +625,7 @@ class S3Request(NativeResource):
             multipart_upload_threshold=None,
             fio_options=None,
             max_active_connections_override=None,
+            object_size_hint=None,
             on_headers=None,
             on_body=None,
             on_done=None,
@@ -632,6 +640,7 @@ class S3Request(NativeResource):
         assert isinstance(multipart_upload_threshold, int) or multipart_upload_threshold is None
         assert isinstance(fio_options, S3FileIoOptions) or fio_options is None
         assert isinstance(max_active_connections_override, int) or max_active_connections_override is None
+        assert isinstance(object_size_hint, int) or object_size_hint is None
 
         if type == S3RequestType.DEFAULT and not operation_name:
             raise ValueError("'operation_name' must be set when using S3RequestType.DEFAULT")
@@ -699,6 +708,7 @@ class S3Request(NativeResource):
             disk_throughput_gbps,
             direct_io,
             max_active_connections_override,
+            object_size_hint,
             s3_request_core)
 
     @property

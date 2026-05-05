@@ -271,6 +271,17 @@ class S3ClientTest(NativeResourceTest):
         self.assertTrue(len(platform_list) > 0)
         self.assertTrue("p4d.24xlarge" in platform_list)
 
+    def test_make_request_rejects_negative_object_size_hint(self):
+        s3_client = s3_client_new(False, self.region)
+        headers = HttpHeaders([("host", "bucket.s3.us-west-2.amazonaws.com")])
+        request = HttpRequest("GET", "/key", headers)
+
+        with self.assertRaises(OverflowError):
+            s3_client.make_request(
+                request=request,
+                type=S3RequestType.GET_OBJECT,
+                object_size_hint=-1)
+
 
 @unittest.skipUnless(os.environ.get('AWS_TEST_S3'), 'set env var to run test: AWS_TEST_S3')
 class S3RequestTest(NativeResourceTest):
@@ -444,6 +455,13 @@ class S3RequestTest(NativeResourceTest):
     def test_get_object_mem_limit(self):
         request = self._get_object_request(self.get_test_object_path)
         self._test_s3_put_get_object(request, S3RequestType.GET_OBJECT, mem_limit=2 * GB)
+
+    def test_get_object_with_object_size_hint(self):
+        request = self._get_object_request(self.get_test_object_path)
+        self._test_s3_put_get_object(
+            request,
+            S3RequestType.GET_OBJECT,
+            object_size_hint=10 * MB)
 
     def test_put_object(self):
         put_body_stream = open(self.temp_put_obj_file_path, "rb")

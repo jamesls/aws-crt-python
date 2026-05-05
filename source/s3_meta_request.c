@@ -337,10 +337,11 @@ PyObject *aws_py_s3_client_make_meta_request(PyObject *self, PyObject *args) {
     double disk_throughput_gbps;                       /* d */
     int direct_io;                                     /* p - boolean predicate */
     uint64_t max_active_connections_override;          /* K */
+    PyObject *object_size_hint_py;                     /* O */
     PyObject *py_core;                                 /* O */
     if (!PyArg_ParseTuple(
             args,
-            "OOOizOOzzs#iipKKppdpKO",
+            "OOOizOOzzs#iipKKppdpKOO",
             &py_s3_request,
             &s3_client_py,
             &http_request_py,
@@ -362,9 +363,22 @@ PyObject *aws_py_s3_client_make_meta_request(PyObject *self, PyObject *args) {
             &disk_throughput_gbps,
             &direct_io,
             &max_active_connections_override,
+            &object_size_hint_py,
             &py_core)) {
         return NULL;
     }
+
+    uint64_t object_size_hint = 0;
+    uint64_t *object_size_hint_ptr = NULL;
+    if (object_size_hint_py != Py_None) {
+        unsigned long long object_size_hint_value = PyLong_AsUnsignedLongLong(object_size_hint_py);
+        if (object_size_hint_value == (unsigned long long)-1 && PyErr_Occurred()) {
+            return NULL;
+        }
+        object_size_hint = (uint64_t)object_size_hint_value;
+        object_size_hint_ptr = &object_size_hint;
+    }
+
     struct aws_s3_client *s3_client = aws_py_get_s3_client(s3_client_py);
     if (!s3_client) {
         return NULL;
@@ -444,6 +458,7 @@ PyObject *aws_py_s3_client_make_meta_request(PyObject *self, PyObject *args) {
         /* If fio options not set, let native code to decide the default instead */
         .fio_opts = fio_options_set ? &fio_opts : NULL,
         .max_active_connections_override = max_active_connections_override,
+        .object_size_hint = object_size_hint_ptr,
         .user_data = meta_request,
     };
 
