@@ -394,6 +394,8 @@ class S3Client(NativeResource):
             request,
             operation_name=None,
             recv_filepath=None,
+            recv_final_filepath=None,
+            recv_file_delete_on_failure=False,
             send_filepath=None,
             signing_config=None,
             credential_provider=None,
@@ -442,6 +444,13 @@ class S3Client(NativeResource):
                 response body is written directly to a file and the
                 `on_body` callback is not invoked. This should give better
                 performance than writing to file from the `on_body` callback.
+
+            recv_final_filepath (Optional[str]): Optional final file path.
+                If set, `recv_filepath` is treated as a temporary path and
+                moved to this final path after a successful download.
+
+            recv_file_delete_on_failure (bool): If True, delete
+                `recv_filepath` if the request fails.
 
             send_filepath (Optional[str]): Optional file path. If set, the
                 request body is read directly from a file and the
@@ -577,6 +586,8 @@ class S3Client(NativeResource):
             request=request,
             operation_name=operation_name,
             recv_filepath=recv_filepath,
+            recv_final_filepath=recv_final_filepath,
+            recv_file_delete_on_failure=recv_file_delete_on_failure,
             send_filepath=send_filepath,
             signing_config=signing_config,
             credential_provider=credential_provider,
@@ -617,6 +628,8 @@ class S3Request(NativeResource):
             request,
             operation_name=None,
             recv_filepath=None,
+            recv_final_filepath=None,
+            recv_file_delete_on_failure=False,
             send_filepath=None,
             signing_config=None,
             credential_provider=None,
@@ -633,6 +646,10 @@ class S3Request(NativeResource):
             region=None):
         assert isinstance(client, S3Client)
         assert isinstance(request, HttpRequest)
+        assert isinstance(recv_filepath, str) or recv_filepath is None
+        assert isinstance(recv_final_filepath, str) or recv_final_filepath is None
+        assert isinstance(recv_file_delete_on_failure, bool)
+        assert isinstance(send_filepath, str) or send_filepath is None
         assert callable(on_headers) or on_headers is None
         assert callable(on_body) or on_body is None
         assert callable(on_done) or on_done is None
@@ -696,6 +713,8 @@ class S3Request(NativeResource):
             signing_config,
             credential_provider,
             recv_filepath,
+            recv_final_filepath,
+            recv_file_delete_on_failure,
             send_filepath,
             region,
             checksum_algorithm,

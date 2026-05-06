@@ -325,6 +325,8 @@ PyObject *aws_py_s3_client_make_meta_request(PyObject *self, PyObject *args) {
     PyObject *signing_config_py;                       /* O */
     PyObject *credential_provider_py;                  /* O */
     const char *recv_filepath;                         /* z */
+    const char *recv_final_filepath;                   /* z */
+    int recv_file_delete_on_failure;                   /* p - boolean predicate */
     const char *send_filepath;                         /* z */
     struct aws_byte_cursor region;                     /* s# */
     enum aws_s3_checksum_algorithm checksum_algorithm; /* i */
@@ -341,7 +343,7 @@ PyObject *aws_py_s3_client_make_meta_request(PyObject *self, PyObject *args) {
     PyObject *py_core;                                 /* O */
     if (!PyArg_ParseTuple(
             args,
-            "OOOizOOzzs#iipKKppdpKOO",
+            "OOOizOOzzpzs#iipKKppdpKOO",
             &py_s3_request,
             &s3_client_py,
             &http_request_py,
@@ -350,6 +352,8 @@ PyObject *aws_py_s3_client_make_meta_request(PyObject *self, PyObject *args) {
             &signing_config_py,
             &credential_provider_py,
             &recv_filepath,
+            &recv_final_filepath,
+            &recv_file_delete_on_failure,
             &send_filepath,
             &region.ptr,
             &region.len,
@@ -448,6 +452,8 @@ PyObject *aws_py_s3_client_make_meta_request(PyObject *self, PyObject *args) {
         .checksum_config = &checksum_config,
         .send_filepath = aws_byte_cursor_from_c_str(send_filepath),
         .recv_filepath = aws_byte_cursor_from_c_str(recv_filepath),
+        .recv_final_filepath = aws_byte_cursor_from_c_str(recv_final_filepath),
+        .recv_file_delete_on_failure = recv_file_delete_on_failure != 0,
         .headers_callback = s_s3_request_on_headers,
         .body_callback = s_s3_request_on_body,
         .finish_callback = s_s3_request_on_finish,
