@@ -22,6 +22,7 @@ from awscrt.s3 import (
     S3ChecksumConfig,
     S3ChecksumLocation,
     S3Client,
+    S3RequestTlsMode,
     S3RequestType,
     S3ResponseError,
     CrossProcessLock,
@@ -281,6 +282,35 @@ class S3ClientTest(NativeResourceTest):
                 request=request,
                 type=S3RequestType.GET_OBJECT,
                 object_size_hint=-1)
+
+    def test_done_callback_dispatcher_shutdown_ordering(self):
+        s3_client = S3Client(
+            region=self.region,
+            tls_mode=S3RequestTlsMode.DISABLED,
+            use_done_callback_dispatcher=True)
+        request = HttpRequest("GET", "/", HttpHeaders([("host", "127.0.0.1")]))
+        callback_order = []
+
+        def on_done(**kwargs):
+            callback_order.append(("done", kwargs["error"] is not None))
+
+        s3_request = s3_client.make_request(
+            request=request,
+            type=S3RequestType.DEFAULT,
+            operation_name="GetObject",
+            on_done=on_done)
+
+        with self.assertRaises(Exception):
+            s3_request.finished_future.result(self.timeout)
+
+        shutdown_event = s3_request.shutdown_event
+        s3_request = None
+        self.assertTrue(shutdown_event.wait(self.timeout))
+        self.assertEqual([("done", True)], callback_order)
+
+        client_shutdown_event = s3_client.shutdown_event
+        s3_client = None
+        self.assertTrue(client_shutdown_event.wait(self.timeout))
 
 
 @unittest.skipUnless(os.environ.get('AWS_TEST_S3'), 'set env var to run test: AWS_TEST_S3')

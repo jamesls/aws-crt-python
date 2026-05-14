@@ -279,6 +279,10 @@ class S3Client(NativeResource):
         max_active_connections_override (Optional[int]):
             When set, this will cap the number of active connections for the meta request.
             When not set, the client will determine this value based on `throughput_target_gbps`. (Recommended)
+
+        use_done_callback_dispatcher (Optional[bool]):
+            When True, request completion callbacks run on a client-owned dispatcher
+            thread instead of the native S3 work-processing thread.
     """
 
     __slots__ = ('shutdown_event', '_region')
@@ -299,7 +303,8 @@ class S3Client(NativeResource):
             memory_limit=None,
             network_interface_names: Optional[Sequence[str]] = None,
             fio_options: Optional['S3FileIoOptions'] = None,
-            max_active_connections_override: Optional[int] = None):
+            max_active_connections_override: Optional[int] = None,
+            use_done_callback_dispatcher: bool = False):
         assert isinstance(bootstrap, ClientBootstrap) or bootstrap is None
         assert isinstance(region, str)
         assert isinstance(signing_config, AwsSigningConfig) or signing_config is None
@@ -315,6 +320,7 @@ class S3Client(NativeResource):
         assert isinstance(network_interface_names, Sequence) or network_interface_names is None
         assert isinstance(fio_options, S3FileIoOptions) or fio_options is None
         assert isinstance(max_active_connections_override, int) or max_active_connections_override is None
+        assert isinstance(use_done_callback_dispatcher, bool)
 
         if credential_provider and signing_config:
             raise ValueError("'credential_provider' has been deprecated in favor of 'signing_config'.  "
@@ -385,6 +391,7 @@ class S3Client(NativeResource):
             disk_throughput_gbps,
             direct_io,
             max_active_connections_override,
+            use_done_callback_dispatcher,
             s3_client_core)
 
     def make_request(
@@ -728,6 +735,7 @@ class S3Request(NativeResource):
             direct_io,
             max_active_connections_override,
             object_size_hint,
+            on_headers is not None,
             s3_request_core)
 
     @property

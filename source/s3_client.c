@@ -7,10 +7,17 @@
 #include "auth.h"
 #include "io.h"
 
+#include <inttypes.h>
+
 #include <aws/auth/credentials.h>
+#include <aws/common/clock.h>
+#include <aws/common/condition_variable.h>
 #include <aws/common/cross_process_lock.h>
 #include <aws/common/hash_table.h>
+#include <aws/common/logging.h>
+#include <aws/common/mutex.h>
 #include <aws/common/string.h>
+#include <aws/common/thread.h>
 #include <aws/s3/s3_client.h>
 
 static const char *s_capsule_name_s3_client = "aws_s3_client";
@@ -184,16 +191,316 @@ PyObject *aws_py_s3_cross_process_lock_release(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
-struct s3_client_binding {
-    struct aws_s3_client *native;
-
-    /* Shutdown callback, reference cleared after invoking callback */
-    PyObject *on_shutdown;
-    /* Reference to python object that reference to other related python object to keep it alive */
-    PyObject *py_core;
+struct s3_finish_callback_dispatcher {
+    struct aws_allocator *allocator;
+    struct aws_thread thread;
+    struct aws_mutex mutex;
+    struct aws_condition_variable signal;
+    struct aws_linked_list queue;
+    bool mutex_initialized;
+    bool signal_initialized;
+    bool thread_initialized;
+    bool thread_started;
+    bool closing;
+    size_t request_ref_count;
+    size_t queue_depth;
+    size_t max_queue_depth;
+    uint64_t fallback_count;
+    uint64_t max_enqueue_to_dispatch_ns;
+    uint64_t max_callback_execution_ns;
+    aws_thread_id_t thread_id;
+    bool thread_id_set;
 };
 
+struct s3_client_shutdown_deferred_task {
+    struct aws_allocator *allocator;
+    struct aws_thread thread;
+    struct s3_client_binding *client;
+    struct s3_finish_callback_dispatcher *dispatcher;
+};
+
+static void s_s3_client_complete_shutdown(struct s3_client_binding *client);
+
+static bool s_dispatcher_should_wake(void *user_data) {
+    struct s3_finish_callback_dispatcher *dispatcher = user_data;
+    return !aws_linked_list_empty(&dispatcher->queue) || (dispatcher->closing && dispatcher->request_ref_count == 0);
+}
+
+static void s_dispatcher_thread(void *user_data) {
+    struct s3_finish_callback_dispatcher *dispatcher = user_data;
+    dispatcher->thread_id = aws_thread_current_thread_id();
+    dispatcher->thread_id_set = true;
+
+    while (true) {
+        struct s3_finish_dispatcher_event *event = NULL;
+
+        aws_mutex_lock(&dispatcher->mutex);
+        aws_condition_variable_wait_pred(&dispatcher->signal, &dispatcher->mutex, s_dispatcher_should_wake, dispatcher);
+
+        if (!aws_linked_list_empty(&dispatcher->queue)) {
+            struct aws_linked_list_node *node = aws_linked_list_pop_front(&dispatcher->queue);
+            event = AWS_CONTAINER_OF(node, struct s3_finish_dispatcher_event, node);
+            dispatcher->queue_depth--;
+        } else if (dispatcher->closing && dispatcher->request_ref_count == 0) {
+            aws_mutex_unlock(&dispatcher->mutex);
+            break;
+        }
+
+        aws_mutex_unlock(&dispatcher->mutex);
+
+        if (event) {
+            uint64_t dispatch_start_ns = 0;
+            if (aws_high_res_clock_get_ticks(&dispatch_start_ns) == AWS_OP_SUCCESS && event->enqueue_time_ns) {
+                uint64_t enqueue_latency_ns = 0;
+                if (aws_sub_u64_checked(dispatch_start_ns, event->enqueue_time_ns, &enqueue_latency_ns) ==
+                        AWS_OP_SUCCESS &&
+                    enqueue_latency_ns > dispatcher->max_enqueue_to_dispatch_ns) {
+                    dispatcher->max_enqueue_to_dispatch_ns = enqueue_latency_ns;
+                }
+            }
+
+            event->dispatch(event);
+
+            uint64_t dispatch_end_ns = 0;
+            if (dispatch_start_ns && aws_high_res_clock_get_ticks(&dispatch_end_ns) == AWS_OP_SUCCESS) {
+                uint64_t callback_latency_ns = 0;
+                if (aws_sub_u64_checked(dispatch_end_ns, dispatch_start_ns, &callback_latency_ns) == AWS_OP_SUCCESS &&
+                    callback_latency_ns > dispatcher->max_callback_execution_ns) {
+                    dispatcher->max_callback_execution_ns = callback_latency_ns;
+                }
+            }
+        }
+    }
+}
+
+static void s_dispatcher_destroy(struct s3_finish_callback_dispatcher *dispatcher) {
+
+    if (!dispatcher) {
+        return;
+    }
+
+    while (!aws_linked_list_empty(&dispatcher->queue)) {
+        struct aws_linked_list_node *node = aws_linked_list_pop_front(&dispatcher->queue);
+        struct s3_finish_dispatcher_event *event = AWS_CONTAINER_OF(node, struct s3_finish_dispatcher_event, node);
+        event->clean_up(event);
+    }
+
+    if (dispatcher->thread_initialized) {
+        aws_thread_clean_up(&dispatcher->thread);
+    }
+    if (dispatcher->signal_initialized) {
+        aws_condition_variable_clean_up(&dispatcher->signal);
+    }
+    if (dispatcher->mutex_initialized) {
+        aws_mutex_clean_up(&dispatcher->mutex);
+    }
+    aws_mem_release(dispatcher->allocator, dispatcher);
+}
+
+static void s_dispatcher_join_and_destroy(struct s3_finish_callback_dispatcher *dispatcher) {
+
+    if (!dispatcher) {
+        return;
+    }
+
+    if (dispatcher->thread_started) {
+        aws_thread_join(&dispatcher->thread);
+    }
+
+    AWS_LOGF_DEBUG(
+        AWS_LS_S3_CLIENT,
+        "S3 Python finish dispatcher stopped; max_queue_depth=%zu, "
+        "max_enqueue_to_dispatch_ns=%" PRIu64 ", "
+        "max_callback_execution_ns=%" PRIu64 ", fallback_count=%" PRIu64,
+        dispatcher->max_queue_depth,
+        dispatcher->max_enqueue_to_dispatch_ns,
+        dispatcher->max_callback_execution_ns,
+        dispatcher->fallback_count);
+
+    s_dispatcher_destroy(dispatcher);
+}
+
+static bool s_dispatcher_is_current_thread(struct s3_finish_callback_dispatcher *dispatcher) {
+
+    return dispatcher->thread_started && dispatcher->thread_id_set &&
+           aws_thread_thread_id_equal(aws_thread_current_thread_id(), dispatcher->thread_id);
+}
+
+static struct s3_finish_callback_dispatcher *s_dispatcher_close(struct s3_client_binding *client) {
+
+    struct s3_finish_callback_dispatcher *dispatcher = client->finish_dispatcher;
+    if (!dispatcher) {
+        return NULL;
+    }
+    client->finish_dispatcher = NULL;
+
+    aws_mutex_lock(&dispatcher->mutex);
+    dispatcher->closing = true;
+    aws_condition_variable_notify_all(&dispatcher->signal);
+    aws_mutex_unlock(&dispatcher->mutex);
+
+    return dispatcher;
+}
+
+static void s_s3_client_deferred_shutdown_thread(void *user_data) {
+
+    struct s3_client_shutdown_deferred_task *task = user_data;
+    s_dispatcher_join_and_destroy(task->dispatcher);
+    s_s3_client_complete_shutdown(task->client);
+    aws_mem_release(task->allocator, task);
+}
+
+static bool s_s3_client_defer_shutdown(
+    struct s3_client_binding *client,
+    struct s3_finish_callback_dispatcher *dispatcher) {
+
+    struct aws_allocator *allocator = aws_py_get_allocator();
+    struct s3_client_shutdown_deferred_task *task =
+        aws_mem_calloc(allocator, 1, sizeof(struct s3_client_shutdown_deferred_task));
+    if (!task) {
+        return false;
+    }
+
+    task->allocator = allocator;
+    task->client = client;
+    task->dispatcher = dispatcher;
+
+    if (aws_thread_init(&task->thread, allocator)) {
+        aws_mem_release(allocator, task);
+        return false;
+    }
+
+    struct aws_thread_options thread_options = *aws_default_thread_options();
+    thread_options.join_strategy = AWS_TJS_MANAGED;
+    thread_options.name = aws_byte_cursor_from_c_str("s3-py-shutdown");
+    if (aws_thread_launch(&task->thread, s_s3_client_deferred_shutdown_thread, task, &thread_options)) {
+        aws_thread_clean_up(&task->thread);
+        aws_mem_release(allocator, task);
+        return false;
+    }
+
+    return true;
+}
+
+int aws_py_s3_client_ensure_finish_dispatcher(struct s3_client_binding *client) {
+
+    if (client->finish_dispatcher) {
+        return AWS_OP_SUCCESS;
+    }
+
+    struct aws_allocator *allocator = aws_py_get_allocator();
+    struct s3_finish_callback_dispatcher *dispatcher =
+        aws_mem_calloc(allocator, 1, sizeof(struct s3_finish_callback_dispatcher));
+    if (!dispatcher) {
+        return AWS_OP_ERR;
+    }
+
+    dispatcher->allocator = allocator;
+    aws_linked_list_init(&dispatcher->queue);
+
+    if (aws_mutex_init(&dispatcher->mutex)) {
+        goto error;
+    }
+    dispatcher->mutex_initialized = true;
+    if (aws_condition_variable_init(&dispatcher->signal)) {
+        goto error;
+    }
+    dispatcher->signal_initialized = true;
+    if (aws_thread_init(&dispatcher->thread, allocator)) {
+        goto error;
+    }
+    dispatcher->thread_initialized = true;
+
+    struct aws_thread_options thread_options = *aws_default_thread_options();
+    thread_options.join_strategy = AWS_TJS_MANUAL;
+    thread_options.name = aws_byte_cursor_from_c_str("s3-py-finish");
+    if (aws_thread_launch(&dispatcher->thread, s_dispatcher_thread, dispatcher, &thread_options)) {
+        goto error;
+    }
+    dispatcher->thread_started = true;
+    client->finish_dispatcher = dispatcher;
+    return AWS_OP_SUCCESS;
+
+error:
+    s_dispatcher_destroy(dispatcher);
+    return AWS_OP_ERR;
+}
+
+struct s3_finish_callback_dispatcher *aws_py_s3_finish_dispatcher_acquire_request_ref(
+    struct s3_client_binding *client) {
+
+    struct s3_finish_callback_dispatcher *dispatcher = client->finish_dispatcher;
+    if (!dispatcher) {
+        return NULL;
+    }
+
+    aws_mutex_lock(&dispatcher->mutex);
+    if (dispatcher->closing) {
+        aws_mutex_unlock(&dispatcher->mutex);
+        return NULL;
+    }
+    dispatcher->request_ref_count++;
+    aws_mutex_unlock(&dispatcher->mutex);
+    return dispatcher;
+}
+
+void aws_py_s3_finish_dispatcher_release_request_ref(struct s3_finish_callback_dispatcher *dispatcher) {
+
+    if (!dispatcher) {
+        return;
+    }
+
+    aws_mutex_lock(&dispatcher->mutex);
+    AWS_ASSERT(dispatcher->request_ref_count > 0);
+    dispatcher->request_ref_count--;
+    aws_condition_variable_notify_all(&dispatcher->signal);
+    aws_mutex_unlock(&dispatcher->mutex);
+}
+
+void aws_py_s3_finish_dispatcher_enqueue(
+    struct s3_finish_callback_dispatcher *dispatcher,
+    struct s3_finish_dispatcher_event *event) {
+
+    aws_high_res_clock_get_ticks(&event->enqueue_time_ns);
+
+    aws_mutex_lock(&dispatcher->mutex);
+    aws_linked_list_push_back(&dispatcher->queue, &event->node);
+    dispatcher->queue_depth++;
+    if (dispatcher->queue_depth > dispatcher->max_queue_depth) {
+        dispatcher->max_queue_depth = dispatcher->queue_depth;
+    }
+    aws_condition_variable_notify_one(&dispatcher->signal);
+    aws_mutex_unlock(&dispatcher->mutex);
+}
+
+void aws_py_s3_finish_dispatcher_record_fallback(struct s3_finish_callback_dispatcher *dispatcher) {
+
+    if (!dispatcher) {
+        return;
+    }
+
+    aws_mutex_lock(&dispatcher->mutex);
+    dispatcher->fallback_count++;
+    aws_mutex_unlock(&dispatcher->mutex);
+}
+
+void aws_py_s3_finish_dispatcher_close_and_join(struct s3_client_binding *client) {
+
+    struct s3_finish_callback_dispatcher *dispatcher = s_dispatcher_close(client);
+    if (!dispatcher) {
+        return;
+    }
+
+    if (s_dispatcher_is_current_thread(dispatcher)) {
+        AWS_LOGF_WARN(AWS_LS_S3_CLIENT, "S3 Python finish dispatcher shutdown reached self-join path");
+        return;
+    }
+
+    s_dispatcher_join_and_destroy(dispatcher);
+}
+
 static void s_destroy(struct s3_client_binding *client) {
+    aws_py_s3_finish_dispatcher_close_and_join(client);
     Py_XDECREF(client->on_shutdown);
     Py_XDECREF(client->py_core);
     aws_mem_release(aws_py_get_allocator(), client);
@@ -215,6 +522,21 @@ static void s_s3_client_capsule_destructor(PyObject *capsule) {
 /* Callback from C land, invoked when the underlying shutdown process finished */
 static void s_s3_client_shutdown(void *user_data) {
     struct s3_client_binding *client = user_data;
+
+    struct s3_finish_callback_dispatcher *dispatcher = s_dispatcher_close(client);
+    if (dispatcher && s_dispatcher_is_current_thread(dispatcher)) {
+        if (s_s3_client_defer_shutdown(client, dispatcher)) {
+            return;
+        }
+        AWS_LOGF_ERROR(AWS_LS_S3_CLIENT, "Failed to defer S3 Python client shutdown from finish dispatcher thread");
+    } else {
+        s_dispatcher_join_and_destroy(dispatcher);
+    }
+
+    s_s3_client_complete_shutdown(client);
+}
+
+static void s_s3_client_complete_shutdown(struct s3_client_binding *client) {
 
     /* Lock for python */
     PyGILState_STATE state;
@@ -240,6 +562,17 @@ struct aws_s3_client *aws_py_get_s3_client(PyObject *client) {
     AWS_PY_RETURN_NATIVE_FROM_BINDING(client, s_capsule_name_s3_client, "S3Client", s3_client_binding);
 }
 
+struct s3_client_binding *aws_py_get_s3_client_binding(PyObject *client) {
+    struct s3_client_binding *binding = aws_py_get_binding(client, s_capsule_name_s3_client, "S3Client");
+    if (binding) {
+        if (binding->native) {
+            return binding;
+        }
+        PyErr_SetString(PyExc_TypeError, "Expected valid 'S3Client', but '_binding.native' is NULL");
+    }
+    return NULL;
+}
+
 PyObject *aws_py_s3_client_new(PyObject *self, PyObject *args) {
     (void)self;
 
@@ -263,11 +596,12 @@ PyObject *aws_py_s3_client_new(PyObject *self, PyObject *args) {
     double disk_throughput_gbps;              /* d */
     int direct_io;                            /* p - boolean predicate */
     uint64_t max_active_connections_override; /* K */
+    int use_done_callback_dispatcher;         /* p */
     PyObject *py_core;                        /* O */
 
     if (!PyArg_ParseTuple(
             args,
-            "OOOOOs#iKKdpKOppdpKO",
+            "OOOOOs#iKKdpKOppdpKpO",
             &bootstrap_py,
             &signing_config_py,
             &credential_provider_py,
@@ -287,6 +621,7 @@ PyObject *aws_py_s3_client_new(PyObject *self, PyObject *args) {
             &disk_throughput_gbps,
             &direct_io,
             &max_active_connections_override,
+            &use_done_callback_dispatcher,
             &py_core)) {
         return NULL;
     }
@@ -351,6 +686,7 @@ PyObject *aws_py_s3_client_new(PyObject *self, PyObject *args) {
 
     s3_client->py_core = py_core;
     Py_INCREF(s3_client->py_core);
+    s3_client->use_done_callback_dispatcher = use_done_callback_dispatcher != 0;
 
     if (network_interface_names_py != Py_None) {
         if (!PyList_Check(network_interface_names_py)) {
